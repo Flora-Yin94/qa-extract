@@ -1,0 +1,153 @@
+name: scrape-cfdi
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Run scraper
+        run: |
+          cat > scrape_cfdi.py <<'PYEOF'
+          import csv, html, json, re, time
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+          from urllib.parse import urlparse, parse_qs
+          import requests
+
+          BASE = "https://www.cfdi.org.cn/cfdi/index?module=A004&m1=10&m2=&nty=STA024&tcode=STA026&pageNo="
+          OUT = Path("output")
+          OUT.mkdir(exist_ok=True)
+          HEADERS = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+              "Accept-Language": "zh-CN,zh;q=9",
+              "Referer": "https://www.cfdi.org.cn/cfdi/index?module=A004&m1=10&m2=&nty=STA024&tcode=STA026",
+          }
+
+          def strip_tags(s):
+              return re.sub(r"<[^>]+>", "", s)
+
+          def clean_text(s):
+              s = html.unescape(strip_tags(s))
+              return s.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+          def parse_page(page, text):
+              chunks = text.split("<div class='page-rep-list'>")[1:]
+              records = []
+              for row, chunk in enumerate(chunks, 1):
+                  chunk = chunk.split('<div class="pagination')[0]
+                  m = re.search(r'<a\s+url="([^"]+)"[^>]*>(.*?)</a>', chunk, re.S)
+                  if not m:
+                      continue
+                  anchor, title_html = m.group(1), m.group(2)
+                  dm = re.search(r'<span\s+style=["\']width:100px;?["\'][^>]*>(.*?)</span>', chunk, re.S)
+                  date = clean_text(dm.group(1)) if dm else ""
+                  divs = re.findall(r"<div\s+class=['\"]que-title['\"]>(.*?)</div>", chunk, re.S)
+                  q = clean_text(divs[0]) if len(divs) > 0 else ""
+                  a = clean_text(divs[1]) if len(divs) > 1 else ""
+                  if q.startswith("咨询内容："):
+                      q = q[len("咨询内容："):].strip()
+                  if a.startswith("回复："):
+                      a = a[len("回复："):].strip()
+                  rid = parse_qs(urlparse(anchor).query).get("id", [""])[0]
+                  records.append({
+                      "page_no": page,
+                      "row_on_page": row,
+                      "source_id": rid,
+                      "source_anchor": anchor,
+                      "title": clean_text(title_html),
+                      "publish_date": date,
+                      "question": q,
+                      "reply": a,
+                      "source_url": BASE + str(page),
+                  })
+              footer = re.search(r"共有\s*(\d+)\s*笔记录,\s*此为第\s*(\d+)\s*-\s*(\d+)\s*笔", text)
+              return records, (tuple(map(int, footer.groups())) if footer else None)
+
+          def fetch_page(page):
+              url = BASE + str(page)
+              last = None
+              for attempt in range(1, 8):
+                  try:
+                      r = requests.get(url, headers=HEADERS, timeout=40)
+                      r.raise_for_status()
+                      r.encoding = r.apparent_encoding or "utf-8"
+                      recs, footer = parse_page(page, r.text)
+                      expected = 2 if page == 478 else 5
+                      if len(recs) != expected:
+                          raise ValueError(f"count={len(recs)} expected={expected}")
+                      if not footer or footer[0] != 2387:
+                          raise ValueError(f"bad footer={footer}")
+                      exp_start = (page - 1) * 5 + 1
+                      exp_end = min(page * 5, 2387)
+                      if footer[1] != exp_start or footer[2] != exp_end:
+                          raise ValueError(f"range={footer[1]}-{footer[2]} expected={exp_start}-{exp_end}")
+                      return page, recs, footer, None
+                  except Exception as e:
+                      last = f"{type(e).__name__}: {e}"
+                      time.sleep(min(20, attempt * 2))
+              return page, [], None, last
+
+          def main():
+              results = {}
+              failed = {}
+              with ThreadPoolExecutor(max_workers=5) as ex:
+                  futs = {ex.submit(fetch_page, p): p for p in range(1, 479)}
+                  done = 0
+                  for fut in as_completed(futs):
+                      page, recs, footer, err = fut.result()
+                      done += 1
+                      if err:
+                          failed[page] = err
+                      else:
+                          results[page] = {"records": recs, "footer": footer}
+                      if done % 20 == 0 or done == 478:
+                          print(f"progress {done}/478 ok={len(results)} failed={len(failed)}", flush=True)
+              records = []
+              for page in range(1, 479):
+                  if page in results:
+                      for r in results[page]["records"]:
+                          r["extract_no"] = len(records) + 1
+                          records.append(r)
+              fields = ["extract_no", "page_no", "row_on_page", "source_id", "title", "publish_date", "question", "reply", "source_url", "source_anchor"]
+              records = [{k: r.get(k, "") for k in fields} for r in records]
+              (OUT / "all_records.json").write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+              with (OUT / "all_records.csv").open("w", encoding="utf-8-sig", newline="") as f:
+                  w = csv.DictWriter(f, fieldnames=fields)
+                  w.writeheader(); w.writerows(records)
+              now = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+              status = {
+                  "updated_at": now,
+                  "target_total": 2387,
+                  "target_pages": 478,
+                  "ok_pages": sorted(results),
+                  "failed_pages": failed,
+                  "parsed_records": len(records),
+                  "missing_count": 2387 - len(records),
+                  "empty_questions": [r["extract_no"] for r in records if not r["question"].strip()],
+                  "empty_replies": [r["extract_no"] for r in records if not r["reply"].strip()],
+              }
+              (OUT / "status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
+              print(json.dumps({k: status[k] for k in ["updated_at", "ok_pages", "failed_pages", "parsed_records", "missing_count"]}, ensure_ascii=False)[:1000])
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python scrape_cfdi.py
+      - name: Commit output
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add output
+          git commit -m "Update CFDI scrape output [skip ci]" || true
+          git push
